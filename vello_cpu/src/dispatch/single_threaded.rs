@@ -1,6 +1,7 @@
 // Copyright 2025 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+mod backdrop;
 use crate::RasterizerSettings;
 use crate::coarse::CommandBucketer;
 use crate::coarse::depth::DepthBuffer;
@@ -11,6 +12,7 @@ use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use crate::record::RecordedFill;
 use crate::region::Regions;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use vello_common::TargetInit;
 use vello_common::color::AlphaColor;
@@ -34,6 +36,7 @@ pub(crate) struct SingleThreadedDispatcher {
     viewport: ViewportState,
     /// Recorder for root and filter-layer command streams, plus layer metadata.
     recorder: CommandRecorder<RecordedFill>,
+    backdrops: Vec<backdrop::Read>,
     /// Storage for generated strips and alpha coverage data.
     strip_storage: StripStorage,
     /// SIMD level for fearless SIMD dispatch.
@@ -52,6 +55,7 @@ impl SingleThreadedDispatcher {
             bucketer: RefCell::new(CommandBucketer::from_wh(width, height)),
             viewport: ViewportState::new(width, height, level),
             recorder: CommandRecorder::new(width, height),
+            backdrops: Vec::new(),
             strip_storage: StripStorage::new(GenerationMode::Append),
             level,
         }
@@ -173,6 +177,7 @@ impl SingleThreadedDispatcher {
             target_init,
             root_is_blend_target,
         );
+        bucketer.filter_paints.clear();
     }
 
     fn rasterize_target<S: Simd, F: FineKernel<S>>(
@@ -233,61 +238,86 @@ impl SingleThreadedDispatcher {
     ) -> FilterContext {
         // TODO: Reuse across frames so that pixmaps can be reused.
         let mut filter_ctx = FilterContext::new(self.recorder.layers.len());
+        if !self.backdrops.is_empty() {
+            self.render_ordered::<S, F>(simd, encoded_paints, image_resolver, &mut filter_ctx);
+            return filter_ctx;
+        }
         // We record filter layers upon "push", so nested filter layers get added after their
         // parents. Subsequent sibling filter layers also get added after the previous layer they
         // are composited into. Therefore, iterating in reverse order is enough to ensure that all
         // dependencies have been rendered before they are invoked.
         for id in self.recorder.filter_layers.iter().rev().copied() {
-            let RecordedLayerKind::Filter {
-                filter_data: filter_plan,
-                placement,
-            } = &self.recorder.layers[id as usize].kind
-            else {
-                unreachable!("filter_layers only contains filter layers");
-            };
-            let pixmap_bbox = placement.pixmap_bbox();
-            if pixmap_bbox.is_empty() {
-                continue;
-            }
-
-            let width = pixmap_bbox.width();
-            let height = pixmap_bbox.height();
-            // TODO: See https://github.com/linebender/vello/pull/1701#discussion_r3400709986, explore
-            // using pools for more resources.
-            let mut pixmap = Pixmap::new(width, height);
-            let params = FineRenderParams {
-                scene_size: (width, height),
-                target_offset: (0, 0),
-            };
-
-            self.bucket_and_rasterize::<S, F>(
+            self.render_filter::<S, F>(
                 simd,
-                &self.recorder.layers[id as usize].nodes,
-                pixmap_bbox,
-                &filter_ctx,
-                (&mut pixmap).into(),
-                params,
-                TargetInit::Clear(PremulColor::from_alpha_color(AlphaColor::TRANSPARENT)),
-                false,
                 encoded_paints,
                 image_resolver,
+                &mut filter_ctx,
+                id as usize,
             );
+        }
+        filter_ctx
+    }
 
-            F::filter_layer(
-                &mut pixmap,
-                &filter_plan.filter,
-                filter_ctx.scratch(),
-                filter_plan.transform,
-            );
-
-            // Save the filtered pixmap to disk for debugging.
-            // #[cfg(all(debug_assertions, feature = "std", feature = "png"))]
-            // save_filtered_layer_debug(&pixmap, id);
-
-            filter_ctx.set_layer(id as usize, pixmap);
+    fn render_filter<S: Simd, F: FineKernel<S>>(
+        &self,
+        simd: S,
+        encoded_paints: &[EncodedPaint],
+        image_resolver: &dyn ImageResolver,
+        filter_ctx: &mut FilterContext,
+        id: usize,
+    ) {
+        let RecordedLayerKind::Filter {
+            filter_data: filter_plan,
+            placement,
+        } = &self.recorder.layers[id].kind
+        else {
+            return;
+        };
+        let pixmap_bbox = placement.pixmap_bbox();
+        if pixmap_bbox.is_empty() {
+            return;
         }
 
-        filter_ctx
+        let width = pixmap_bbox.width();
+        let height = pixmap_bbox.height();
+        // TODO: See https://github.com/linebender/vello/pull/1701#discussion_r3400709986, explore
+        // using pools for more resources.
+        let mut pixmap = Pixmap::new(width, height);
+        let params = FineRenderParams {
+            scene_size: (width, height),
+            target_offset: (0, 0),
+        };
+
+        self.bucket_and_rasterize::<S, F>(
+            simd,
+            &self.recorder.layers[id].nodes,
+            pixmap_bbox,
+            filter_ctx,
+            (&mut pixmap).into(),
+            params,
+            TargetInit::Clear(PremulColor::from_alpha_color(AlphaColor::TRANSPARENT)),
+            false,
+            encoded_paints,
+            image_resolver,
+        );
+
+        F::filter_layer(
+            &mut pixmap,
+            &filter_plan.filter,
+            filter_ctx.scratch(),
+            filter_plan.transform,
+        );
+
+        // Filter layers have a single parent. Once its source is complete
+        // subsequent draws and reads can only see the parent's result.
+        for child in self.recorder.layers[id]
+            .nodes
+            .iter()
+            .filter_map(|node| node.layer)
+        {
+            filter_ctx.release(child as usize);
+        }
+        filter_ctx.set_layer(id, pixmap);
     }
 }
 
@@ -394,6 +424,20 @@ impl Dispatcher for SingleThreadedDispatcher {
         );
     }
 
+    fn fill_backdrop(
+        &mut self,
+        bounds: Rect,
+        transform: Affine,
+        ancestors: usize,
+        filter: vello_common::filter_effects::Filter,
+    ) {
+        self.record_backdrop(bounds, transform, ancestors, filter);
+    }
+
+    fn filter_memory_bytes(&self) -> usize {
+        self.filter_bytes()
+    }
+
     fn pop_layer(&mut self) {
         self.viewport.pop_layer(self.recorder.pop_layer());
     }
@@ -401,6 +445,7 @@ impl Dispatcher for SingleThreadedDispatcher {
     fn reset(&mut self, width: u16, height: u16) {
         // Bucketer will be reset on demand, so no need to reset it here.
         self.recorder.reset(width, height);
+        self.backdrops.clear();
         self.strip_storage.clear();
         self.viewport.reset(width, height);
     }

@@ -92,8 +92,13 @@ pub(crate) fn apply_blur(
     // Upsample back to original resolution, undoing the levels coarsest first
     for axes in levels.rev() {
         let (w, h) = sizer.current();
-        upscale_axes(pixmap, w, h, axes, edge_mode);
-        sizer.upscale_axes(axes);
+        let (width, height) = sizer.upscale_axes(axes);
+        if axes.x() {
+            upscale_x(pixmap, w, h, width, edge_mode);
+        }
+        if axes.y() {
+            upscale_y(pixmap, width, h, height, edge_mode);
+        }
     }
 
     debug_assert_eq!(
@@ -169,27 +174,6 @@ fn downscale_axes(
             let dst_height = src_height.div_ceil(2);
             downscale_y(src, src_width, src_height, dst_height, edge_mode);
             (src_width, dst_height)
-        }
-    }
-}
-
-/// Upsample the given axes by 2x, see [`upscale`].
-fn upscale_axes(
-    src: &mut Pixmap,
-    src_width: u16,
-    src_height: u16,
-    axes: DecimationAxes,
-    edge_mode: EdgeMode,
-) -> (u16, u16) {
-    match axes {
-        DecimationAxes::Both => upscale(src, src_width, src_height, edge_mode),
-        DecimationAxes::X => {
-            upscale_x(src, src_width, src_height, edge_mode);
-            (src_width * 2, src_height)
-        }
-        DecimationAxes::Y => {
-            upscale_y(src, src_width, src_height, edge_mode);
-            (src_width, src_height * 2)
         }
     }
 }
@@ -397,16 +381,12 @@ fn downscale_y(
 ///   → weights: 0.75×pixel\[k\] + 0.25×pixel\[k-1\]
 /// - Position `2k+1`: distance 0.5 from center at `2k+0.5`, distance 1.5 from center at `2k+2.5`
 ///   → weights: 0.75×pixel\[k\] + 0.25×pixel\[k+1\]
-pub(crate) fn upscale(
-    src: &mut Pixmap,
-    src_width: u16,
-    src_height: u16,
-    edge_mode: EdgeMode,
-) -> (u16, u16) {
+#[cfg(test)]
+fn upscale(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeMode) -> (u16, u16) {
     let dst_width = src_width * 2;
     let dst_height = src_height * 2;
-    upscale_x(src, src_width, src_height, edge_mode);
-    upscale_y(src, dst_width, src_height, edge_mode);
+    upscale_x(src, src_width, src_height, dst_width, edge_mode);
+    upscale_y(src, dst_width, src_height, dst_height, edge_mode);
     (dst_width, dst_height)
 }
 
@@ -416,7 +396,13 @@ pub(crate) fn upscale(
 /// generates two output pixels with different weights based on their distance from
 /// the downsampled pixel's center position.
 /// Operates in-place by processing backwards to avoid overwriting source data.
-fn upscale_x(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeMode) {
+fn upscale_x(
+    src: &mut Pixmap,
+    src_width: u16,
+    src_height: u16,
+    dst_width: u16,
+    edge_mode: EdgeMode,
+) {
     // Process backwards (right to left) to avoid overwriting source data
     for y in 0..src_height {
         // Maintain sliding window of three pixels: prev, current, next
@@ -433,7 +419,9 @@ fn upscale_x(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeM
             // output[2x+1] = 0.75×p1 + 0.25×p0  (position 2x+1 is 0.5 from center at 2x+0.5)
             let dst_x = x * 2;
             src.set_pixel(dst_x, y, interpolate_25_75(p2, p1));
-            src.set_pixel(dst_x + 1, y, interpolate_75_25(p1, p0));
+            if dst_x + 1 < dst_width {
+                src.set_pixel(dst_x + 1, y, interpolate_75_25(p1, p0));
+            }
 
             // Advance sliding window for next iteration
             p0 = p1;
@@ -448,7 +436,13 @@ fn upscale_x(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeM
 /// generates two output pixels with different weights based on their distance from
 /// the downsampled pixel's center position.
 /// Operates in-place by processing backwards to avoid overwriting source data.
-fn upscale_y(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeMode) {
+fn upscale_y(
+    src: &mut Pixmap,
+    src_width: u16,
+    src_height: u16,
+    dst_height: u16,
+    edge_mode: EdgeMode,
+) {
     // Process backwards (bottom to top) to avoid overwriting source data
     for x in 0..src_width {
         // Maintain sliding window of three pixels: prev, current, next
@@ -465,7 +459,9 @@ fn upscale_y(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeM
             // output[2y+1] = 0.75×p1 + 0.25×p0  (position 2y+1 is 0.5 from center at 2y+0.5)
             let dst_y = y * 2;
             src.set_pixel(x, dst_y, interpolate_25_75(p2, p1));
-            src.set_pixel(x, dst_y + 1, interpolate_75_25(p1, p0));
+            if dst_y + 1 < dst_height {
+                src.set_pixel(x, dst_y + 1, interpolate_75_25(p1, p0));
+            }
 
             // Advance sliding window for next iteration
             p0 = p1;
@@ -1298,7 +1294,7 @@ mod tests {
     fn test_upscale_x_non_uniform() {
         let mut pixmap = pixmap_from_red(4, 2, &[&[34, 104], &[46, 116]]);
 
-        upscale_x(&mut pixmap, 2, 2, EdgeMode::Duplicate);
+        upscale_x(&mut pixmap, 2, 2, 4, EdgeMode::Duplicate);
 
         // Row 0 [34, 104]:
         //   x=0: interp25_75(34,34)=34,  interp75_25(34,104)=(34*3+104+2)>>2 = 52
@@ -1313,7 +1309,7 @@ mod tests {
     fn test_upscale_y_non_uniform() {
         let mut pixmap = pixmap_from_red(4, 4, &[&[34, 52, 87, 104], &[46, 64, 99, 116]]);
 
-        upscale_y(&mut pixmap, 4, 2, EdgeMode::Duplicate);
+        upscale_y(&mut pixmap, 4, 2, 4, EdgeMode::Duplicate);
 
         #[rustfmt::skip]
         assert_red_values(&pixmap, [

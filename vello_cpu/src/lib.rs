@@ -170,6 +170,7 @@ mod render;
 mod coarse;
 mod dispatch;
 mod filter;
+pub use filter::supports_filter_primitive;
 mod record;
 #[cfg(feature = "text")]
 mod text;

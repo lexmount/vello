@@ -419,6 +419,12 @@ impl<D> CommandRecorder<D> {
         id
     }
 
+    /// Include pixels produced by the renderer itself (such as a backdrop
+    /// read) in the active layer's bounds, without recording a source draw.
+    pub fn include_bounds(&mut self, bounds: RectU16) {
+        self.record_bbox(|| Some(bounds));
+    }
+
     fn record_bbox(&mut self, bbox: impl FnOnce() -> Option<RectU16>) {
         let Some(layer) = self.layer_stack.last_mut() else {
             return;
