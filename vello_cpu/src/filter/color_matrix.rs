@@ -47,7 +47,8 @@ pub(super) fn apply(pixmap: &mut Pixmap, matrix: &[f32; 20]) {
             }
         };
         let alpha = channel(rows[3]);
-        let premul = |row| (channel(row) * alpha / 255) as u8;
+        // Match both the SIMD and scalar paths in Pixmap::from_parts.
+        let premul = |row| ((channel(row) * alpha + 255) >> 8) as u8;
         pixel.r = premul(rows[0]);
         pixel.g = premul(rows[1]);
         pixel.b = premul(rows[2]);
@@ -86,7 +87,7 @@ mod tests {
             );
             assert_eq!(
                 px.data_as_u8_slice(),
-                &[0, 0, 0, 0, 1, 1, 0, 1, 31, 64, 0, 64, 0, 0, 115, 128]
+                &[0, 0, 0, 0, 1, 1, 0, 1, 32, 64, 0, 64, 0, 0, 115, 128]
             );
         }
         matrix[19] = 0.1;
