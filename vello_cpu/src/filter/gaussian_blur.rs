@@ -21,7 +21,8 @@
 use super::FilterEffect;
 use crate::filter::context::ScratchBuffer;
 use vello_common::filter::gaussian_blur::{
-    DecimationAxes, DecimationSizer, GaussianBlur, decimation_levels,
+    DecimationAxes, DecimationSizer, GaussianBlur, MAX_KERNEL_SIZE, compute_gaussian_kernel,
+    decimation_levels,
 };
 use vello_common::filter_effects::EdgeMode;
 use vello_common::peniko::color::PremulRgba8;
@@ -39,6 +40,7 @@ impl FilterEffect for GaussianBlur {
         apply_blur(
             pixmap,
             scratch,
+            [self.std_deviation_x, self.std_deviation_y],
             self.n_decimations_x,
             self.n_decimations_y,
             self.kernel_x(),
@@ -54,6 +56,39 @@ impl FilterEffect for GaussianBlur {
     }
 }
 
+/// Reuse the precomputed kernel when every level halves the span exactly.
+/// An odd mirrored level preserves both edges, so its scale is ceil(n/2)/n.
+fn axis_kernel<'a>(
+    mut span: u16,
+    sigma: f32,
+    levels: usize,
+    kernel: &'a [f32],
+    edge_mode: EdgeMode,
+    weights: &'a mut [f32; MAX_KERNEL_SIZE],
+) -> (usize, &'a [f32]) {
+    if edge_mode != EdgeMode::Mirror || span.trailing_zeros() as usize >= levels {
+        return (levels, kernel);
+    }
+
+    // plan_decimated_blur maps variance v to (v - 1.5) / 4. In terms of
+    // v + 0.5 this is just a change of scale by the squared reduction ratio.
+    let mut variance = sigma * sigma;
+    let mut levels = 0;
+    while variance > 4.0 && span > 1 {
+        let next = span.div_ceil(2);
+        let ratio = f32::from(next) / f32::from(span);
+        variance = (variance + 0.5) * ratio * ratio - 0.5;
+        span = next;
+        levels += 1;
+    }
+    if span <= 1 {
+        return (levels, &[1.0]);
+    }
+    let size;
+    (*weights, size) = compute_gaussian_kernel(variance.sqrt());
+    (levels, &weights[..usize::from(size)])
+}
+
 /// Apply Gaussian blur using multi-scale decimation and upsampling.
 ///
 /// Uses a precomputed decimation plan and kernel per axis for optimal performance.
@@ -65,15 +100,34 @@ impl FilterEffect for GaussianBlur {
 pub(crate) fn apply_blur(
     pixmap: &mut Pixmap,
     scratch: &mut Pixmap,
+    sigma: [f32; 2],
     n_decimations_x: usize,
     n_decimations_y: usize,
     kernel_x: &[f32],
     kernel_y: &[f32],
     edge_mode: EdgeMode,
 ) {
-    let levels = decimation_levels(n_decimations_x, n_decimations_y);
     let width = pixmap.width();
     let height = pixmap.height();
+    let mut weights_x = [0.0; MAX_KERNEL_SIZE];
+    let mut weights_y = [0.0; MAX_KERNEL_SIZE];
+    let (nx, kernel_x) = axis_kernel(
+        width,
+        sigma[0],
+        n_decimations_x,
+        kernel_x,
+        edge_mode,
+        &mut weights_x,
+    );
+    let (ny, kernel_y) = axis_kernel(
+        height,
+        sigma[1],
+        n_decimations_y,
+        kernel_y,
+        edge_mode,
+        &mut weights_y,
+    );
+    let levels = decimation_levels(nx, ny);
 
     // Track logical dimensions through decimation (physical buffer stays the same size)
     let mut sizer = DecimationSizer::new(width, height);
@@ -688,9 +742,7 @@ fn interpolate_75_25(p0: PremulRgba8, p1: PremulRgba8) -> PremulRgba8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vello_common::filter::gaussian_blur::{
-        GaussianBlur, MAX_KERNEL_SIZE, compute_gaussian_kernel, plan_decimated_blur,
-    };
+    use vello_common::filter::gaussian_blur::plan_decimated_blur;
 
     /// Test edge extension with Duplicate mode.
     #[test]
@@ -905,6 +957,7 @@ mod tests {
             apply_blur(
                 &mut pixmap,
                 &mut scratch,
+                [2.; 2],
                 n_decimations,
                 n_decimations,
                 kernel,
@@ -941,6 +994,7 @@ mod tests {
             apply_blur(
                 &mut pixmap,
                 &mut scratch,
+                [blur.std_deviation_x, blur.std_deviation_y],
                 blur.n_decimations_x,
                 blur.n_decimations_y,
                 blur.kernel_x(),
@@ -992,6 +1046,7 @@ mod tests {
         apply_blur(
             &mut horizontal,
             &mut scratch,
+            [blur_x.std_deviation_x, blur_x.std_deviation_y],
             blur_x.n_decimations_x,
             blur_x.n_decimations_y,
             blur_x.kernel_x(),
@@ -1002,6 +1057,7 @@ mod tests {
         apply_blur(
             &mut vertical,
             &mut scratch,
+            [blur_y.std_deviation_x, blur_y.std_deviation_y],
             blur_y.n_decimations_x,
             blur_y.n_decimations_y,
             blur_y.kernel_x(),

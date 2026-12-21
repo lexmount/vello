@@ -488,33 +488,49 @@ mod tests {
         );
     }
 
+    fn blurred_halves(width: u16, height: u16, sigma: f32, reversed: bool) -> Pixmap {
+        let rect = Rect::new(0., 0., f64::from(width), f64::from(height));
+        let half = if width > height {
+            Rect::new(0., 0., rect.x1 / 2., rect.y1)
+        } else {
+            Rect::new(0., 0., rect.x1, rect.y1 / 2.)
+        };
+        let mut ctx = RenderContext::new_with(
+            width,
+            height,
+            RenderSettings {
+                num_threads: 0,
+                ..Default::default()
+            },
+        );
+        let (background, foreground) = if reversed { (BLUE, RED) } else { (RED, BLUE) };
+        ctx.fill(FillDraw::new(rect, background));
+        ctx.fill(FillDraw::new(half, foreground));
+        let blur = Filter::from_primitive(FilterPrimitive::gaussian_blur(sigma, EdgeMode::Mirror));
+        ctx.fill_backdrop(rect, Affine::IDENTITY, 0, blur);
+        let mut frame = Pixmap::new(width, height);
+        ctx.render(&mut frame, &mut Resources::new());
+        frame
+    }
+
+    #[test]
+    fn mirrored_blur_keeps_its_strength_across_a_power_of_two() {
+        // Both panels are almost exactly two standard deviations wide.
+        // Rounding up the reduced width without rescaling the kernel would
+        // change the edge intensity by more than 25 levels.
+        let edge = |width| blurred_halves(width, 16, 128., false).sample(0, 0).r;
+        let reference = edge(256);
+        assert!(reference.abs_diff(77) <= 5);
+        assert!(reference.abs_diff(edge(258)) <= 5);
+    }
+
     #[test]
     fn large_mirrored_blur_preserves_equal_areas_across_odd_levels() {
         // After the first halving, 258 pixels go through 129, 65, 33, ... .
         // Reversing the colors must not favor either end of the sampling rect.
         for (width, height) in [(258, 16), (16, 258)] {
-            let rect = Rect::new(0., 0., f64::from(width), f64::from(height));
-            let half = if width > height {
-                Rect::new(0., 0., rect.x1 / 2., rect.y1)
-            } else {
-                Rect::new(0., 0., rect.x1, rect.y1 / 2.)
-            };
-            for (background, foreground) in [(RED, BLUE), (BLUE, RED)] {
-                let mut ctx = RenderContext::new_with(
-                    width,
-                    height,
-                    RenderSettings {
-                        num_threads: 0,
-                        ..Default::default()
-                    },
-                );
-                ctx.fill(FillDraw::new(rect, background));
-                ctx.fill(FillDraw::new(half, foreground));
-                let blur =
-                    Filter::from_primitive(FilterPrimitive::gaussian_blur(532., EdgeMode::Mirror));
-                ctx.fill_backdrop(rect, Affine::IDENTITY, 0, blur);
-                let mut frame = Pixmap::new(width, height);
-                ctx.render(&mut frame, &mut Resources::new());
+            for reversed in [false, true] {
+                let frame = blurred_halves(width, height, 532., reversed);
                 for pixel in frame.data() {
                     assert!(
                         pixel.r.abs_diff(128) <= 3 && pixel.b.abs_diff(128) <= 3,
