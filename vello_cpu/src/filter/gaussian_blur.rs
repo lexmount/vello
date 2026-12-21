@@ -21,7 +21,8 @@
 use super::FilterEffect;
 use crate::filter::context::ScratchBuffer;
 use vello_common::filter::gaussian_blur::{
-    DecimationAxes, DecimationSizer, GaussianBlur, decimation_levels,
+    DecimationAxes, DecimationSizer, GaussianBlur, MAX_KERNEL_SIZE, compute_gaussian_kernel,
+    decimation_levels,
 };
 use vello_common::filter_effects::EdgeMode;
 use vello_common::peniko::color::PremulRgba8;
@@ -39,6 +40,7 @@ impl FilterEffect for GaussianBlur {
         apply_blur(
             pixmap,
             scratch,
+            [self.std_deviation_x, self.std_deviation_y],
             self.n_decimations_x,
             self.n_decimations_y,
             self.kernel_x(),
@@ -54,6 +56,39 @@ impl FilterEffect for GaussianBlur {
     }
 }
 
+/// Reuse the precomputed kernel when every level halves the span exactly.
+/// An odd mirrored level preserves both edges, so its scale is ceil(n/2)/n.
+fn axis_kernel<'a>(
+    mut span: u16,
+    sigma: f32,
+    levels: usize,
+    kernel: &'a [f32],
+    edge_mode: EdgeMode,
+    weights: &'a mut [f32; MAX_KERNEL_SIZE],
+) -> (usize, &'a [f32]) {
+    if edge_mode != EdgeMode::Mirror || span.trailing_zeros() as usize >= levels {
+        return (levels, kernel);
+    }
+
+    // plan_decimated_blur maps variance v to (v - 1.5) / 4. In terms of
+    // v + 0.5 this is just a change of scale by the squared reduction ratio.
+    let mut variance = sigma * sigma;
+    let mut levels = 0;
+    while variance > 4.0 && span > 1 {
+        let next = span.div_ceil(2);
+        let ratio = f32::from(next) / f32::from(span);
+        variance = (variance + 0.5) * ratio * ratio - 0.5;
+        span = next;
+        levels += 1;
+    }
+    if span <= 1 {
+        return (levels, &[1.0]);
+    }
+    let size;
+    (*weights, size) = compute_gaussian_kernel(variance.sqrt());
+    (levels, &weights[..usize::from(size)])
+}
+
 /// Apply Gaussian blur using multi-scale decimation and upsampling.
 ///
 /// Uses a precomputed decimation plan and kernel per axis for optimal performance.
@@ -65,15 +100,34 @@ impl FilterEffect for GaussianBlur {
 pub(crate) fn apply_blur(
     pixmap: &mut Pixmap,
     scratch: &mut Pixmap,
+    sigma: [f32; 2],
     n_decimations_x: usize,
     n_decimations_y: usize,
     kernel_x: &[f32],
     kernel_y: &[f32],
     edge_mode: EdgeMode,
 ) {
-    let levels = decimation_levels(n_decimations_x, n_decimations_y);
     let width = pixmap.width();
     let height = pixmap.height();
+    let mut weights_x = [0.0; MAX_KERNEL_SIZE];
+    let mut weights_y = [0.0; MAX_KERNEL_SIZE];
+    let (nx, kernel_x) = axis_kernel(
+        width,
+        sigma[0],
+        n_decimations_x,
+        kernel_x,
+        edge_mode,
+        &mut weights_x,
+    );
+    let (ny, kernel_y) = axis_kernel(
+        height,
+        sigma[1],
+        n_decimations_y,
+        kernel_y,
+        edge_mode,
+        &mut weights_y,
+    );
+    let levels = decimation_levels(nx, ny);
 
     // Track logical dimensions through decimation (physical buffer stays the same size)
     let mut sizer = DecimationSizer::new(width, height);
@@ -92,8 +146,13 @@ pub(crate) fn apply_blur(
     // Upsample back to original resolution, undoing the levels coarsest first
     for axes in levels.rev() {
         let (w, h) = sizer.current();
-        upscale_axes(pixmap, w, h, axes, edge_mode);
-        sizer.upscale_axes(axes);
+        let (width, height) = sizer.upscale_axes(axes);
+        if axes.x() {
+            upscale_x(pixmap, w, h, width, edge_mode);
+        }
+        if axes.y() {
+            upscale_y(pixmap, width, h, height, edge_mode);
+        }
     }
 
     debug_assert_eq!(
@@ -169,27 +228,6 @@ fn downscale_axes(
             let dst_height = src_height.div_ceil(2);
             downscale_y(src, src_width, src_height, dst_height, edge_mode);
             (src_width, dst_height)
-        }
-    }
-}
-
-/// Upsample the given axes by 2x, see [`upscale`].
-fn upscale_axes(
-    src: &mut Pixmap,
-    src_width: u16,
-    src_height: u16,
-    axes: DecimationAxes,
-    edge_mode: EdgeMode,
-) -> (u16, u16) {
-    match axes {
-        DecimationAxes::Both => upscale(src, src_width, src_height, edge_mode),
-        DecimationAxes::X => {
-            upscale_x(src, src_width, src_height, edge_mode);
-            (src_width * 2, src_height)
-        }
-        DecimationAxes::Y => {
-            upscale_y(src, src_width, src_height, edge_mode);
-            (src_width, src_height * 2)
         }
     }
 }
@@ -292,7 +330,8 @@ pub(crate) fn convolve_y(
     }
 }
 
-/// Downsample image by 2x using separable \[1,3,3,1\]/8 binomial filter.
+/// Downsample using a separable \[1,3,3,1\]/8 filter, with area sampling
+/// on odd mirrored axes to preserve the span.
 ///
 /// Performs horizontal and vertical decimation in sequence. Returns the new
 /// logical dimensions (ceil(width/2), ceil(height/2)).
@@ -311,7 +350,85 @@ pub(crate) fn downscale(
     (dst_width, dst_height)
 }
 
-/// Horizontal decimation pass using \[1,3,3,1\]/8 filter.
+/// A mirrored span must keep both edges fixed. Rounding an odd width up and
+/// sampling at a 2:1 step gives the last texel extra weight at every level.
+/// Walk rows or columns of the original pixmap using its physical stride.
+fn resize_odd_mirror<const HORIZONTAL: bool>(
+    pixmap: &mut Pixmap,
+    src_len: u16,
+    dst_len: u16,
+    lines: u16,
+) {
+    if src_len == dst_len {
+        return;
+    }
+    let stride = usize::from(pixmap.width());
+    let (step, pitch) = if HORIZONTAL { (1, stride) } else { (stride, 1) };
+    let pixels = pixmap.data_mut();
+    let n = usize::from(src_len);
+    let m = usize::from(dst_len);
+    // Keep 32 fractional bits in the step, then use 16-bit weights for
+    // pixel arithmetic so even the longest span needs no per-channel divides.
+    const ONE: u64 = 1 << 32;
+    if n > m {
+        let unit = ONE / n as u64;
+        for line in 0..usize::from(lines) {
+            let row = &mut pixels[line * pitch..];
+            // With n = 2m - 1, output i covers three source texels in
+            // proportions i : m : (m - 1 - i). Their sum is exactly n.
+            for i in 0..m {
+                let left = row[(2 * i).saturating_sub(1) * step];
+                let mid = row[2 * i * step];
+                let right = row[(2 * i + 1).min(n - 1) * step];
+                row[i * step] = weighted_sample(
+                    left,
+                    mid,
+                    right,
+                    ((i as u64 * unit) >> 16) as u32,
+                    (((m - 1 - i) as u64 * unit) >> 16) as u32,
+                );
+            }
+        }
+    } else {
+        let scale = ONE * n as u64 / m as u64;
+        for line in 0..usize::from(lines) {
+            let row = &mut pixels[line * pitch..];
+            // Reconstruct at (i + 1/2) * n / m - 1/2. Work backwards
+            // so that writing the expanded row never destroys its input.
+            for i in (0..m).rev() {
+                let pos = (i as u64 * scale + scale / 2).saturating_sub(ONE / 2);
+                let j = (pos >> 32) as usize;
+                let a = row[j * step];
+                let b = row[(j + 1).min(n - 1) * step];
+                row[i * step] = weighted_sample(a, a, b, 0, (pos as u32) >> 16);
+            }
+        }
+    }
+}
+
+#[inline]
+fn weighted_sample(
+    a: PremulRgba8,
+    b: PremulRgba8,
+    c: PremulRgba8,
+    left: u32,
+    right: u32,
+) -> PremulRgba8 {
+    const UNIT: u32 = 1 << 16;
+    let center = UNIT - left - right;
+    let channel = |x: u8, y: u8, z: u8| {
+        ((left * u32::from(x) + center * u32::from(y) + right * u32::from(z) + UNIT / 2) >> 16)
+            as u8
+    };
+    PremulRgba8 {
+        r: channel(a.r, b.r, c.r),
+        g: channel(a.g, b.g, c.g),
+        b: channel(a.b, b.b, c.b),
+        a: channel(a.a, b.a, c.a),
+    }
+}
+
+/// Horizontal decimation pass.
 ///
 /// Reduces width by 2x while applying a binomial blur kernel. The \[1,3,3,1\] weights
 /// approximate a Gaussian and contribute variance=0.75 before the 2x downsampling.
@@ -322,6 +439,9 @@ fn downscale_x(
     dst_width: u16,
     edge_mode: EdgeMode,
 ) {
+    if edge_mode == EdgeMode::Mirror && src_width % 2 == 1 {
+        return resize_odd_mirror::<true>(src, src_width, dst_width, src_height);
+    }
     for y in 0..src_height {
         // Sliding window: maintains 2 previous pixels (x0, x1) to form 4-tap filter
         // with current pixels (x2, x3). Start with sample at -1 for implicit left padding.
@@ -345,7 +465,7 @@ fn downscale_x(
     }
 }
 
-/// Vertical decimation pass using \[1,3,3,1\]/8 filter.
+/// Vertical decimation pass.
 ///
 /// Reduces logical height by 2x while applying a binomial blur kernel.
 /// Operates in-place by writing to the beginning of the same buffer.
@@ -356,6 +476,9 @@ fn downscale_y(
     dst_height: u16,
     edge_mode: EdgeMode,
 ) {
+    if edge_mode == EdgeMode::Mirror && src_height % 2 == 1 {
+        return resize_odd_mirror::<false>(src, src_height, dst_height, src_width);
+    }
     for x in 0..src_width {
         // Sliding window: maintains 2 previous pixels (y0, y1) to form 4-tap filter
         // with current pixels (y2, y3). Start with sample at -1 for implicit top padding.
@@ -397,16 +520,12 @@ fn downscale_y(
 ///   → weights: 0.75×pixel\[k\] + 0.25×pixel\[k-1\]
 /// - Position `2k+1`: distance 0.5 from center at `2k+0.5`, distance 1.5 from center at `2k+2.5`
 ///   → weights: 0.75×pixel\[k\] + 0.25×pixel\[k+1\]
-pub(crate) fn upscale(
-    src: &mut Pixmap,
-    src_width: u16,
-    src_height: u16,
-    edge_mode: EdgeMode,
-) -> (u16, u16) {
+#[cfg(test)]
+fn upscale(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeMode) -> (u16, u16) {
     let dst_width = src_width * 2;
     let dst_height = src_height * 2;
-    upscale_x(src, src_width, src_height, edge_mode);
-    upscale_y(src, dst_width, src_height, edge_mode);
+    upscale_x(src, src_width, src_height, dst_width, edge_mode);
+    upscale_y(src, dst_width, src_height, dst_height, edge_mode);
     (dst_width, dst_height)
 }
 
@@ -416,7 +535,16 @@ pub(crate) fn upscale(
 /// generates two output pixels with different weights based on their distance from
 /// the downsampled pixel's center position.
 /// Operates in-place by processing backwards to avoid overwriting source data.
-fn upscale_x(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeMode) {
+fn upscale_x(
+    src: &mut Pixmap,
+    src_width: u16,
+    src_height: u16,
+    dst_width: u16,
+    edge_mode: EdgeMode,
+) {
+    if edge_mode == EdgeMode::Mirror && dst_width % 2 == 1 {
+        return resize_odd_mirror::<true>(src, src_width, dst_width, src_height);
+    }
     // Process backwards (right to left) to avoid overwriting source data
     for y in 0..src_height {
         // Maintain sliding window of three pixels: prev, current, next
@@ -433,7 +561,9 @@ fn upscale_x(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeM
             // output[2x+1] = 0.75×p1 + 0.25×p0  (position 2x+1 is 0.5 from center at 2x+0.5)
             let dst_x = x * 2;
             src.set_pixel(dst_x, y, interpolate_25_75(p2, p1));
-            src.set_pixel(dst_x + 1, y, interpolate_75_25(p1, p0));
+            if dst_x + 1 < dst_width {
+                src.set_pixel(dst_x + 1, y, interpolate_75_25(p1, p0));
+            }
 
             // Advance sliding window for next iteration
             p0 = p1;
@@ -448,7 +578,16 @@ fn upscale_x(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeM
 /// generates two output pixels with different weights based on their distance from
 /// the downsampled pixel's center position.
 /// Operates in-place by processing backwards to avoid overwriting source data.
-fn upscale_y(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeMode) {
+fn upscale_y(
+    src: &mut Pixmap,
+    src_width: u16,
+    src_height: u16,
+    dst_height: u16,
+    edge_mode: EdgeMode,
+) {
+    if edge_mode == EdgeMode::Mirror && dst_height % 2 == 1 {
+        return resize_odd_mirror::<false>(src, src_height, dst_height, src_width);
+    }
     // Process backwards (bottom to top) to avoid overwriting source data
     for x in 0..src_width {
         // Maintain sliding window of three pixels: prev, current, next
@@ -465,7 +604,9 @@ fn upscale_y(src: &mut Pixmap, src_width: u16, src_height: u16, edge_mode: EdgeM
             // output[2y+1] = 0.75×p1 + 0.25×p0  (position 2y+1 is 0.5 from center at 2y+0.5)
             let dst_y = y * 2;
             src.set_pixel(x, dst_y, interpolate_25_75(p2, p1));
-            src.set_pixel(x, dst_y + 1, interpolate_75_25(p1, p0));
+            if dst_y + 1 < dst_height {
+                src.set_pixel(x, dst_y + 1, interpolate_75_25(p1, p0));
+            }
 
             // Advance sliding window for next iteration
             p0 = p1;
@@ -601,9 +742,7 @@ fn interpolate_75_25(p0: PremulRgba8, p1: PremulRgba8) -> PremulRgba8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vello_common::filter::gaussian_blur::{
-        GaussianBlur, MAX_KERNEL_SIZE, compute_gaussian_kernel, plan_decimated_blur,
-    };
+    use vello_common::filter::gaussian_blur::plan_decimated_blur;
 
     /// Test edge extension with Duplicate mode.
     #[test]
@@ -818,6 +957,7 @@ mod tests {
             apply_blur(
                 &mut pixmap,
                 &mut scratch,
+                [2.; 2],
                 n_decimations,
                 n_decimations,
                 kernel,
@@ -854,6 +994,7 @@ mod tests {
             apply_blur(
                 &mut pixmap,
                 &mut scratch,
+                [blur.std_deviation_x, blur.std_deviation_y],
                 blur.n_decimations_x,
                 blur.n_decimations_y,
                 blur.kernel_x(),
@@ -905,6 +1046,7 @@ mod tests {
         apply_blur(
             &mut horizontal,
             &mut scratch,
+            [blur_x.std_deviation_x, blur_x.std_deviation_y],
             blur_x.n_decimations_x,
             blur_x.n_decimations_y,
             blur_x.kernel_x(),
@@ -915,6 +1057,7 @@ mod tests {
         apply_blur(
             &mut vertical,
             &mut scratch,
+            [blur_y.std_deviation_x, blur_y.std_deviation_y],
             blur_y.n_decimations_x,
             blur_y.n_decimations_y,
             blur_y.kernel_x(),
@@ -1260,6 +1403,16 @@ mod tests {
     }
 
     #[test]
+    fn mirrored_odd_span_keeps_the_centered_texel_centered() {
+        let mut pixmap = pixmap_from_red(5, 1, &[&[0, 0, 255, 0, 0]]);
+        downscale_x(&mut pixmap, 5, 1, 3, EdgeMode::Mirror);
+        // The middle texel covers 3/5 of the middle output cell.
+        assert_red_values(&pixmap, [[0, 153, 0]]);
+        upscale_x(&mut pixmap, 3, 1, 5, EdgeMode::Mirror);
+        assert_red_values(&pixmap, [[0, 61, 153, 61, 0]]);
+    }
+
+    #[test]
     fn test_downscale_x_non_uniform() {
         //   (0,0)=0    (1,0)=40   (2,0)=80   (3,0)=120
         //   (0,1)=20   (1,1)=60   (2,1)=100  (3,1)=140
@@ -1298,7 +1451,7 @@ mod tests {
     fn test_upscale_x_non_uniform() {
         let mut pixmap = pixmap_from_red(4, 2, &[&[34, 104], &[46, 116]]);
 
-        upscale_x(&mut pixmap, 2, 2, EdgeMode::Duplicate);
+        upscale_x(&mut pixmap, 2, 2, 4, EdgeMode::Duplicate);
 
         // Row 0 [34, 104]:
         //   x=0: interp25_75(34,34)=34,  interp75_25(34,104)=(34*3+104+2)>>2 = 52
@@ -1313,7 +1466,7 @@ mod tests {
     fn test_upscale_y_non_uniform() {
         let mut pixmap = pixmap_from_red(4, 4, &[&[34, 52, 87, 104], &[46, 64, 99, 116]]);
 
-        upscale_y(&mut pixmap, 4, 2, EdgeMode::Duplicate);
+        upscale_y(&mut pixmap, 4, 2, 4, EdgeMode::Duplicate);
 
         #[rustfmt::skip]
         assert_red_values(&pixmap, [

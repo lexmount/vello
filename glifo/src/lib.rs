@@ -61,8 +61,9 @@ pub use atlas::{
 };
 pub use glyph::{
     AtlasCacher, BitmapGlyphImage, BitmapGlyphKey, BitmapGlyphProvider, BitmapGlyphRequest,
-    FontEmbolden, Glyph, GlyphColr, GlyphPrepCache, GlyphPrepCacheMut, GlyphRenderError, GlyphRun,
-    GlyphRunBackend, GlyphRunBuilder, GlyphRunRenderer, GlyphSkipReason, HintCache,
-    HintCacheConfig, HintKey, NormalizedCoord, OutlineCache, SkippedGlyph,
+    FontEmbolden, Glyph, GlyphColr, GlyphInkBounds, GlyphPrepCache, GlyphPrepCacheMut,
+    GlyphRenderError, GlyphRepresentation, GlyphRun, GlyphRunBackend, GlyphRunBuilder,
+    GlyphRunRenderer, GlyphSkipReason, HintCache, HintCacheConfig, HintKey, NormalizedCoord,
+    OutlineCache, SkippedGlyph,
 };
 pub use interface::{DrawSink, GlyphRenderer};

@@ -50,7 +50,8 @@ impl PreparedFilter {
             .map(move |primitive| Self::from_primitive(primitive, transform))
     }
 
-    fn from_primitive(primitive: &FilterPrimitive, transform: &Affine) -> Self {
+    /// Prepare one spatial or flood primitive for the given transform.
+    pub fn from_primitive(primitive: &FilterPrimitive, transform: &Affine) -> Self {
         match primitive {
             FilterPrimitive::Flood { color } => {
                 let flood = Flood::new(*color);

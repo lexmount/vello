@@ -379,6 +379,42 @@ impl RenderContext {
         )
     }
 
+    /// Sample the unfinished source pixels of this layer and up to `ancestors`
+    /// enclosing layers. The transformed rectangle bounds the entire filter chain.
+    /// The destination supplied to `render_with` is outside the recorded scene.
+    ///
+    /// # Panics
+    /// Requires single-threaded rendering and supported filter primitives.
+    pub fn fill_backdrop(
+        &mut self,
+        bounds: Rect,
+        transform: Affine,
+        ancestors: usize,
+        filter: vello_common::filter_effects::Filter,
+    ) {
+        let stages = filter.graph.primitives();
+        if stages.is_empty() || bounds.is_zero_area() {
+            return;
+        }
+        assert!(
+            stages.iter().all(crate::supports_filter_primitive),
+            "unsupported backdrop stage"
+        );
+        let transform = self.path_transform(transform);
+        self.dispatcher.fill_backdrop(
+            transform.transform_rect_bbox(bounds),
+            transform,
+            ancestors,
+            filter,
+        );
+    }
+
+    /// Conservative byte bound for CPU filter pixmaps and simultaneous
+    /// scratch buffers. Query after closing all layers, before rendering.
+    pub fn filter_memory_bytes(&self) -> usize {
+        self.dispatcher.filter_memory_bytes()
+    }
+
     /// Push a new layer with the given transform.
     ///
     /// The transform applies to both the clip and the filter of the layer, but not to its mask.
@@ -965,7 +1001,12 @@ mod tests {
             PremulRgba8 {
                 r: 128,
                 g: 0,
-                b: 127,
+                // u8 rounds source alpha before blending. f32 rounds only the result.
+                b: if cfg!(feature = "u8_pipeline") {
+                    127
+                } else {
+                    128
+                },
                 a: 255,
             }
         );

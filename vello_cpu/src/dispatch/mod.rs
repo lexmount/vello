@@ -65,6 +65,18 @@ pub(crate) trait Dispatcher: Debug + Send {
         mask: Option<OwnedMask>,
         filter_data: Option<FilterData>,
     );
+    fn fill_backdrop(
+        &mut self,
+        _bounds: Rect,
+        _transform: Affine,
+        _ancestors: usize,
+        _filter: vello_common::filter_effects::Filter,
+    ) {
+        unimplemented!("backdrop reads require single-threaded rendering");
+    }
+    fn filter_memory_bytes(&self) -> usize {
+        0
+    }
     fn pop_layer(&mut self);
     fn reset(&mut self, width: u16, height: u16);
     fn flush(&mut self);

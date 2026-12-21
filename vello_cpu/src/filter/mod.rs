@@ -8,6 +8,7 @@
 //! Filters are applied to rendered layer pixmaps and may use scratch storage for
 //! intermediate buffers.
 
+mod color_matrix;
 pub(crate) mod context;
 mod drop_shadow;
 mod flood;
@@ -17,9 +18,26 @@ mod shift;
 
 use context::ScratchBuffer;
 use vello_common::filter::PreparedFilter;
-use vello_common::filter_effects::Filter;
+use vello_common::filter_effects::{Filter, FilterPrimitive};
 use vello_common::kurbo::Affine;
 use vello_common::pixmap::Pixmap;
+
+/// Whether the single-threaded CPU renderer supports a single source filter.
+/// A matrix that paints transparent black needs an explicit filter region,
+/// which content-bounded layers cannot provide.
+pub fn supports_filter_primitive(primitive: &FilterPrimitive) -> bool {
+    match primitive {
+        FilterPrimitive::Flood { .. }
+        | FilterPrimitive::GaussianBlur { .. }
+        | FilterPrimitive::DropShadow { .. }
+        | FilterPrimitive::DropShadowOnly { .. }
+        | FilterPrimitive::Offset { .. } => true,
+        FilterPrimitive::ColorMatrix { matrix } => {
+            matrix[19] == 0.0 && matrix.iter().all(|v| v.is_finite())
+        }
+        _ => false,
+    }
+}
 
 /// Trait for filter effects that can be applied to layers.
 ///
@@ -60,8 +78,16 @@ pub(crate) fn filter_lowp(
     filter_scratch: &mut ScratchBuffer,
     transform: Affine,
 ) {
-    for prepared in PreparedFilter::chain(filter, &transform) {
-        match prepared {
+    for primitive in filter.graph.primitives() {
+        if let FilterPrimitive::ColorMatrix { matrix } = primitive {
+            assert!(
+                supports_filter_primitive(primitive),
+                "invalid or unbounded color matrix"
+            );
+            color_matrix::apply(pixmap, matrix);
+            continue;
+        }
+        match PreparedFilter::from_primitive(primitive, &transform) {
             PreparedFilter::Flood(flood) => {
                 flood.execute_lowp(pixmap, filter_scratch);
             }
@@ -94,8 +120,16 @@ pub(crate) fn filter_highp(
     filter_scratch: &mut ScratchBuffer,
     transform: Affine,
 ) {
-    for prepared in PreparedFilter::chain(filter, &transform) {
-        match prepared {
+    for primitive in filter.graph.primitives() {
+        if let FilterPrimitive::ColorMatrix { matrix } = primitive {
+            assert!(
+                supports_filter_primitive(primitive),
+                "invalid or unbounded color matrix"
+            );
+            color_matrix::apply(pixmap, matrix);
+            continue;
+        }
+        match PreparedFilter::from_primitive(primitive, &transform) {
             PreparedFilter::Flood(flood) => {
                 flood.execute_highp(pixmap, filter_scratch);
             }

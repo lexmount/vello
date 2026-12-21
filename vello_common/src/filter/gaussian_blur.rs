@@ -322,14 +322,12 @@ impl DecimationSizer {
     /// Apply a new upscale operation on the given axes, undoing the matching downscale.
     #[inline]
     pub fn upscale_axes(&mut self, axes: DecimationAxes) -> (u16, u16) {
-        // Clamp because upscale can exceed target on odd dimensions (e.g., 5→3→6 > 5)
+        // Odd dimensions cannot be recovered by doubling the reduced size.
         if axes.x() {
-            let target_w = self.width_stack.pop().unwrap();
-            self.width = (self.width * 2).min(target_w);
+            self.width = self.width_stack.pop().unwrap();
         }
         if axes.y() {
-            let target_h = self.height_stack.pop().unwrap();
-            self.height = (self.height * 2).min(target_h);
+            self.height = self.height_stack.pop().unwrap();
         }
         (self.width, self.height)
     }

@@ -31,6 +31,10 @@ impl FilterContext {
         self.layers[id] = Some(Arc::new(pixmap));
     }
 
+    pub(crate) fn release(&mut self, id: usize) {
+        self.layers[id] = None;
+    }
+
     pub(crate) fn filter_layer(&self, id: usize) -> Option<Arc<Pixmap>> {
         self.layers.get(id).and_then(Option::as_ref).cloned()
     }
@@ -47,16 +51,21 @@ impl ScratchBuffer {
     }
 
     pub(crate) fn get_scratch_buffer(&mut self, width: u16, height: u16) -> &mut Pixmap {
-        match &mut self.scratch_buffer {
-            None => {
-                self.scratch_buffer = Some(Pixmap::new(width, height));
-            }
-            Some(buf) if buf.width() < width || buf.height() < height => {
-                buf.resize(width, height);
-            }
-            Some(_) => {}
+        if self
+            .scratch_buffer
+            .as_ref()
+            .is_none_or(|buf| buf.capacity() < usize::from(width) * usize::from(height))
+        {
+            // Growing a Vec can double its capacity and briefly keep both
+            // allocations alive. Keep the preflight memory bound exact.
+            self.scratch_buffer = None;
+            self.scratch_buffer = Some(Pixmap::new(width, height));
+        }
+        let buf = self.scratch_buffer.as_mut().unwrap();
+        if buf.width() < width || buf.height() < height {
+            buf.resize(width, height);
         }
 
-        self.scratch_buffer.as_mut().unwrap()
+        buf
     }
 }

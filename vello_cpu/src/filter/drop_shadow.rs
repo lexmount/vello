@@ -79,6 +79,7 @@ fn apply_drop_shadow(
         apply_blur(
             &mut shadow_pixmap,
             scratch,
+            [std_deviation; 2],
             n_decimations,
             n_decimations,
             kernel,
