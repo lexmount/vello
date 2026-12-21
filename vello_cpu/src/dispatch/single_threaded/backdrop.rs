@@ -489,6 +489,44 @@ mod tests {
     }
 
     #[test]
+    fn large_mirrored_blur_preserves_equal_areas_across_odd_levels() {
+        // After the first halving, 258 pixels go through 129, 65, 33, ... .
+        // Reversing the colors must not favor either end of the sampling rect.
+        for (width, height) in [(258, 16), (16, 258)] {
+            let rect = Rect::new(0., 0., f64::from(width), f64::from(height));
+            let half = if width > height {
+                Rect::new(0., 0., rect.x1 / 2., rect.y1)
+            } else {
+                Rect::new(0., 0., rect.x1, rect.y1 / 2.)
+            };
+            for (background, foreground) in [(RED, BLUE), (BLUE, RED)] {
+                let mut ctx = RenderContext::new_with(
+                    width,
+                    height,
+                    RenderSettings {
+                        num_threads: 0,
+                        ..Default::default()
+                    },
+                );
+                ctx.fill(FillDraw::new(rect, background));
+                ctx.fill(FillDraw::new(half, foreground));
+                let blur =
+                    Filter::from_primitive(FilterPrimitive::gaussian_blur(532., EdgeMode::Mirror));
+                ctx.fill_backdrop(rect, Affine::IDENTITY, 0, blur);
+                let mut frame = Pixmap::new(width, height);
+                ctx.render(&mut frame, &mut Resources::new());
+                for pixel in frame.data() {
+                    assert!(
+                        pixel.r.abs_diff(128) <= 3 && pixel.b.abs_diff(128) <= 3,
+                        "{width}x{height}: {pixel:?}"
+                    );
+                    assert_eq!((pixel.g, pixel.a), (0, 255));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn odd_sample_extents_survive_single_axis_blur() {
         for (x, y) in [(12., 0.), (0., 12.), (14., 9.)] {
             let mut ctx = RenderContext::new_with(

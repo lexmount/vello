@@ -276,7 +276,8 @@ pub(crate) fn convolve_y(
     }
 }
 
-/// Downsample image by 2x using separable \[1,3,3,1\]/8 binomial filter.
+/// Downsample using a separable \[1,3,3,1\]/8 filter, with area sampling
+/// on odd mirrored axes to preserve the span.
 ///
 /// Performs horizontal and vertical decimation in sequence. Returns the new
 /// logical dimensions (ceil(width/2), ceil(height/2)).
@@ -295,7 +296,85 @@ pub(crate) fn downscale(
     (dst_width, dst_height)
 }
 
-/// Horizontal decimation pass using \[1,3,3,1\]/8 filter.
+/// A mirrored span must keep both edges fixed. Rounding an odd width up and
+/// sampling at a 2:1 step gives the last texel extra weight at every level.
+/// Walk rows or columns of the original pixmap using its physical stride.
+fn resize_odd_mirror<const HORIZONTAL: bool>(
+    pixmap: &mut Pixmap,
+    src_len: u16,
+    dst_len: u16,
+    lines: u16,
+) {
+    if src_len == dst_len {
+        return;
+    }
+    let stride = usize::from(pixmap.width());
+    let (step, pitch) = if HORIZONTAL { (1, stride) } else { (stride, 1) };
+    let pixels = pixmap.data_mut();
+    let n = usize::from(src_len);
+    let m = usize::from(dst_len);
+    // Keep 32 fractional bits in the step, then use 16-bit weights for
+    // pixel arithmetic so even the longest span needs no per-channel divides.
+    const ONE: u64 = 1 << 32;
+    if n > m {
+        let unit = ONE / n as u64;
+        for line in 0..usize::from(lines) {
+            let row = &mut pixels[line * pitch..];
+            // With n = 2m - 1, output i covers three source texels in
+            // proportions i : m : (m - 1 - i). Their sum is exactly n.
+            for i in 0..m {
+                let left = row[(2 * i).saturating_sub(1) * step];
+                let mid = row[2 * i * step];
+                let right = row[(2 * i + 1).min(n - 1) * step];
+                row[i * step] = weighted_sample(
+                    left,
+                    mid,
+                    right,
+                    ((i as u64 * unit) >> 16) as u32,
+                    (((m - 1 - i) as u64 * unit) >> 16) as u32,
+                );
+            }
+        }
+    } else {
+        let scale = ONE * n as u64 / m as u64;
+        for line in 0..usize::from(lines) {
+            let row = &mut pixels[line * pitch..];
+            // Reconstruct at (i + 1/2) * n / m - 1/2. Work backwards
+            // so that writing the expanded row never destroys its input.
+            for i in (0..m).rev() {
+                let pos = (i as u64 * scale + scale / 2).saturating_sub(ONE / 2);
+                let j = (pos >> 32) as usize;
+                let a = row[j * step];
+                let b = row[(j + 1).min(n - 1) * step];
+                row[i * step] = weighted_sample(a, a, b, 0, (pos as u32) >> 16);
+            }
+        }
+    }
+}
+
+#[inline]
+fn weighted_sample(
+    a: PremulRgba8,
+    b: PremulRgba8,
+    c: PremulRgba8,
+    left: u32,
+    right: u32,
+) -> PremulRgba8 {
+    const UNIT: u32 = 1 << 16;
+    let center = UNIT - left - right;
+    let channel = |x: u8, y: u8, z: u8| {
+        ((left * u32::from(x) + center * u32::from(y) + right * u32::from(z) + UNIT / 2) >> 16)
+            as u8
+    };
+    PremulRgba8 {
+        r: channel(a.r, b.r, c.r),
+        g: channel(a.g, b.g, c.g),
+        b: channel(a.b, b.b, c.b),
+        a: channel(a.a, b.a, c.a),
+    }
+}
+
+/// Horizontal decimation pass.
 ///
 /// Reduces width by 2x while applying a binomial blur kernel. The \[1,3,3,1\] weights
 /// approximate a Gaussian and contribute variance=0.75 before the 2x downsampling.
@@ -306,6 +385,9 @@ fn downscale_x(
     dst_width: u16,
     edge_mode: EdgeMode,
 ) {
+    if edge_mode == EdgeMode::Mirror && src_width % 2 == 1 {
+        return resize_odd_mirror::<true>(src, src_width, dst_width, src_height);
+    }
     for y in 0..src_height {
         // Sliding window: maintains 2 previous pixels (x0, x1) to form 4-tap filter
         // with current pixels (x2, x3). Start with sample at -1 for implicit left padding.
@@ -329,7 +411,7 @@ fn downscale_x(
     }
 }
 
-/// Vertical decimation pass using \[1,3,3,1\]/8 filter.
+/// Vertical decimation pass.
 ///
 /// Reduces logical height by 2x while applying a binomial blur kernel.
 /// Operates in-place by writing to the beginning of the same buffer.
@@ -340,6 +422,9 @@ fn downscale_y(
     dst_height: u16,
     edge_mode: EdgeMode,
 ) {
+    if edge_mode == EdgeMode::Mirror && src_height % 2 == 1 {
+        return resize_odd_mirror::<false>(src, src_height, dst_height, src_width);
+    }
     for x in 0..src_width {
         // Sliding window: maintains 2 previous pixels (y0, y1) to form 4-tap filter
         // with current pixels (y2, y3). Start with sample at -1 for implicit top padding.
@@ -403,6 +488,9 @@ fn upscale_x(
     dst_width: u16,
     edge_mode: EdgeMode,
 ) {
+    if edge_mode == EdgeMode::Mirror && dst_width % 2 == 1 {
+        return resize_odd_mirror::<true>(src, src_width, dst_width, src_height);
+    }
     // Process backwards (right to left) to avoid overwriting source data
     for y in 0..src_height {
         // Maintain sliding window of three pixels: prev, current, next
@@ -443,6 +531,9 @@ fn upscale_y(
     dst_height: u16,
     edge_mode: EdgeMode,
 ) {
+    if edge_mode == EdgeMode::Mirror && dst_height % 2 == 1 {
+        return resize_odd_mirror::<false>(src, src_height, dst_height, src_width);
+    }
     // Process backwards (bottom to top) to avoid overwriting source data
     for x in 0..src_width {
         // Maintain sliding window of three pixels: prev, current, next
@@ -1253,6 +1344,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mirrored_odd_span_keeps_the_centered_texel_centered() {
+        let mut pixmap = pixmap_from_red(5, 1, &[&[0, 0, 255, 0, 0]]);
+        downscale_x(&mut pixmap, 5, 1, 3, EdgeMode::Mirror);
+        // The middle texel covers 3/5 of the middle output cell.
+        assert_red_values(&pixmap, [[0, 153, 0]]);
+        upscale_x(&mut pixmap, 3, 1, 5, EdgeMode::Mirror);
+        assert_red_values(&pixmap, [[0, 61, 153, 61, 0]]);
     }
 
     #[test]
