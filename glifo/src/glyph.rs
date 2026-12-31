@@ -1589,6 +1589,7 @@ fn expand_rect_with_segment(rect: &mut Rect, seg: PathSeg, y_span: RangeInclusiv
 ///
 /// This extracts the glyph path from the outline cache, creating a `GlyphType::Outline`
 /// without any positioning information.
+#[inline]
 fn create_outline_glyph<'a>(
     glyph_id: u32,
     font_info: FontInfo,
