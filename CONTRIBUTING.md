@@ -3,20 +3,14 @@
 Contributions are welcome by pull request. The [Rust code of conduct] applies.
 For questions and design discussion, use the [#vello channel on Zulip][zulip].
 
-Reviewer time is the scarcest resource on this project. [AGENTS.md](AGENTS.md)
-describes what makes a change quick to review. It is written for coding agents,
-but it applies to every contribution:
+To help reviewers focus on your change, please follow these guidelines.
 
-- [Contribution policy](AGENTS.md#contribution-policy): LLM-generated code is
-  welcome, but you must understand it, review it yourself, and disclose LLM use
+- Review and understand any LLM-generated code you submit and disclose LLM use
   in the PR description.
-- [Tests](AGENTS.md#tests): prefer a `#[vello_test]` snapshot test for anything
-  visible in the rendered output.
-- [Making changes easy to review](AGENTS.md#making-changes-easy-to-review):
-  keep mechanical changes, snapshot updates and behavior changes in separate
+- Prefer a `#[vello_test]` snapshot test for anything visible in the rendered
+  output.
+- Keep mechanical changes, snapshot updates and behavior changes in separate
   commits.
-- [Writing PR descriptions](AGENTS.md#writing-pr-descriptions) and
-  [Writing issues](AGENTS.md#writing-issues).
 
 ## Before opening a pull request
 

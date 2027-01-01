@@ -1,7 +1,6 @@
 <!--
 Keep this short: reviewers can read the diff, so cover only what it cannot.
 Include only what applies, and delete these comments and any line you leave empty.
-See "Writing PR descriptions" in AGENTS.md: https://github.com/linebender/vello/blob/main/AGENTS.md#writing-pr-descriptions
 
 - Why: the problem or motivation, with links to issues (e.g. "Fixes #123").
 - How it works, if the approach is not obvious from the code.
